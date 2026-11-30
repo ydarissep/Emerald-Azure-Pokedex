@@ -34,6 +34,17 @@ function regexSpecies(textSpecies, species){
 
 
 function regexBaseStats(textBaseStats, species){
+    let frontPicConversionTable = {}
+    const gMonFrontPicsMatch = textBaseStats.match(/gMon(?:Still)?FrontPic_\w+.*?$/igm)
+    if (gMonFrontPicsMatch){
+        frontPicConversionTable["restoreSpeciesInfo"] = "\n"
+        gMonFrontPicsMatch.forEach(frontPicPath => {
+            frontPicConversionTable["restoreSpeciesInfo"] += frontPicPath + "\n"
+        })
+    }
+
+
+
     // because why not
     let learnsetTable = {}
     const sLearnsetMatch = textBaseStats.match(/(?:s\w+LevelUpLearnset|s\w+TeachableLearnset)\[\].*?}\s*;/igs)
@@ -82,7 +93,7 @@ function regexBaseStats(textBaseStats, species){
 
     const regex = /baseHP|baseAttack|baseDefense|baseSpeed|baseSpAttack|baseSpDefense|types|itemCommon|itemRare|eggGroups|abilities|catchRate|levelUpLearnset|teachableLearnset|eggMoveLearnset|frontPic/
     let stop = false, value, name, defines = {}, define = "", keep = false, argument = [], argumentDefine = [], start = false, defineEggGroups = {}
-    let levelUpLearnsetConversionTable = {}, teachableLearnsetsConversionTable = {}, eggMoveLearnsetsConversionTable = {}, frontPicConversionTable = {}
+    let levelUpLearnsetConversionTable = {}, teachableLearnsetsConversionTable = {}, eggMoveLearnsetsConversionTable = {}
 
     mainLoop: for(let i = 0; i < lines.length; i++){
         const line = lines[i].trim()
@@ -854,6 +865,7 @@ function getSpriteConversionTable(textFrontPicTable, species){
 }
 
 function regexSprite(textSprite, conversionTable, species){
+    textSprite += conversionTable["restoreSpeciesInfo"]
     const paths = {}   // gMonFrontPic_Bulbasaur -> "bulbasaur/anim_front"   (INCBIN lines)
     const links = {}   // gMonFrontPic_Bulbasaur -> "gMonStillFrontPic_Bulbasaur"   (alias(...) and #define lines)
 
