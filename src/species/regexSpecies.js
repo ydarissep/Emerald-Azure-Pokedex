@@ -95,6 +95,61 @@ function regexBaseStats(textBaseStats, species){
     let stop = false, value, name, defines = {}, define = "", keep = false, argument = [], argumentDefine = [], start = false, defineEggGroups = {}
     let levelUpLearnsetConversionTable = {}, teachableLearnsetsConversionTable = {}, eggMoveLearnsetsConversionTable = {}
 
+    // ---- evolutions ------------------------------------------------------------------------------------------
+    // The preprocessor replaced some constants by their value, so the file says
+    //     {EVO_ITEM, 215, SPECIES_X}   {IF_GENDER, 0xFE}   {IF_WEATHER, 3}   {IF_MIN_FRIENDSHIP, ((8 >= 7) ? 160 : 220)}
+    // where it used to say ITEM_ICE_STONE / MON_FEMALE / WEATHER_RAIN / FRIENDSHIP_EVO_THRESHOLD.
+    // These tables put the names back, so the result is the same strings as before.
+    // (Taken from the old and the new species_info.h side by side. A number that is not in a table stays a number
+    //  and is listed in the console: add it here, or rebuild the table from your include/constants headers.)
+    const evolutionNumbers = {
+        items: {
+            "1": "ITEM_POKE_BALL",
+            "211": "ITEM_FIRE_STONE",
+            "212": "ITEM_WATER_STONE",
+            "213": "ITEM_THUNDER_STONE",
+            "214": "ITEM_LEAF_STONE",
+            "215": "ITEM_ICE_STONE",
+            "216": "ITEM_SUN_STONE",
+            "217": "ITEM_MOON_STONE",
+            "218": "ITEM_SHINY_STONE",
+            "219": "ITEM_DUSK_STONE",
+            "220": "ITEM_DAWN_STONE",
+            "223": "ITEM_CRACKED_POT",
+            "224": "ITEM_CHIPPED_POT",
+            "227": "ITEM_DRAGON_SCALE",
+            "228": "ITEM_UPGRADE",
+            "234": "ITEM_PRISM_SCALE",
+            "433": "ITEM_POISON_BARB",
+            "442": "ITEM_METAL_COAT",
+            "464": "ITEM_SOOTHE_BELL",
+            "466": "ITEM_KINGS_ROCK",
+            "767": "ITEM_GIMMIGHOUL_COIN",
+            "797": "ITEM_LINKING_CORD",
+            "798": "ITEM_PEAT_BLOCK",
+            "802": "ITEM_UNREMARKABLE_TEACUP",
+            "803": "ITEM_MASTERPIECE_TEACUP",
+            "815": "ITEM_METAL_ALLOY"
+        },
+        weather: {
+            "3": "WEATHER_RAIN",
+            "5": "WEATHER_RAIN_THUNDERSTORM",
+            "22": "WEATHER_FOG"
+        },
+        gender: {
+            "0xFE": "MON_FEMALE",
+            "0x00": "MON_MALE"
+        }
+    }
+    const missingEvolutionNumbers = new Set()
+    const restoreEvolutionName = (table, word) => {
+        if (word in table)
+            return table[word]
+        if (/^(?:0x[0-9a-f]+|\d+)$/i.test(word))
+            missingEvolutionNumbers.add(word)
+        return word
+    }
+
     mainLoop: for(let i = 0; i < lines.length; i++){
         const line = lines[i].trim()
 
@@ -350,6 +405,62 @@ function regexBaseStats(textBaseStats, species){
                         const method = evolutionsMatch[1]
                         let condition = evolutionsMatch[2]
                         let targetSpecies = evolutionsMatch[3]
+
+                        // {EVO_ITEM, 215, SPECIES_X}: the item is a number now
+                        if (method === "EVO_ITEM")
+                            condition = restoreEvolutionName(evolutionNumbers.items, condition)
+
+                        // Every {IF_...} group of this evolution. It is the same in both forms of the file:
+                        //   CONDITIONS({IF_TIME, TIME_NIGHT}, {IF_KNOWS_MOVE, MOVE_X})                                   (macro, before)
+                        //   ((const struct EvolutionParam[]) { {IF_TIME, TIME_NIGHT}, {IF_KNOWS_MOVE, 5}, {CONDITIONS_END} })   (expanded, now)
+                        // {CONDITIONS_END} and { 0xFFFF } are not IF_ groups, so they are skipped on their own.
+                        const conditionMatch = evolutionEntry.match(/\{\s*IF_[^{}]*\}/g) // {IF_MIN_FRIENDSHIP, ((8 >= 7) ? 160 : 220)}, {IF_TIME, TIME_NIGHT}
+                        if (conditionMatch){
+                            for (let c = 0; c < conditionMatch.length; c++){
+                                // ((8 >= 7) ? 160 : 220) is what FRIENDSHIP_EVO_THRESHOLD expands to
+                                const group = conditionMatch[c].replace(/\(\(\s*\d+\s*>=\s*\d+\s*\)\s*\?\s*\d+\s*:\s*\d+\s*\)/, "FRIENDSHIP_EVO_THRESHOLD")
+                                const conditions = group.match(/\w+/g) // IF_MIN_FRIENDSHIP, FRIENDSHIP_EVO_THRESHOLD
+                                if (conditions){
+                                    for (let w = 0; w < conditions.length; w++){
+                                        let word = conditions[w]
+                                        if (conditions[0] === "IF_WEATHER" && w === 1)
+                                            word = restoreEvolutionName(evolutionNumbers.weather, word)
+                                        else if (conditions[0] === "IF_GENDER" && w === 1)
+                                            word = restoreEvolutionName(evolutionNumbers.gender, word)
+                                        else if (/ITEM/.test(conditions[0]) && w === 1) // IF_HOLD_ITEM_NO_CONSUME, IF_BAG_ITEM_COUNT (item, count): only the item is an id
+                                            word = restoreEvolutionName(evolutionNumbers.items, word)
+                                        condition += "_" + word.replaceAll(/TIME(?:_)?|WEATHER(?:_)?|IF_MIN_FRIENDSHIP|_EVO_THRESHOLD|^MOVE_|^SPECIES_|^ITEM_|^MON_|^TYPE_/g, "")
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!(targetSpecies in species)){
+                            const form = Object.keys(species).find(speciesName => speciesName.startsWith(targetSpecies + "_"))
+                            if (form){
+                                targetSpecies = form
+                            }
+                        }
+ 
+                        if (targetSpecies in species){
+                            species[name]["evolution"].push([method, condition, targetSpecies])
+                        }
+                    }
+                    /*
+                    // Token pasting left over from macros: SPECIES_SPEWPA_##ICY_SNOW -> SPECIES_SPEWPA_ICY_SNOW
+                    const evolutionLine = line.replace(/\s*##\s* /g, "")
+ 
+                    // A line can hold several evolutions: EVOLUTION({EVO_ITEM, ...}, {EVO_ITEM, ...}).
+                    // Splitting on every "{EVO_..." gives one chunk per evolution (and each chunk keeps its own CONDITIONS)
+                    const evolutionEntries = evolutionLine.split(/\{(?=\s*EVO_\w+)/).slice(1)
+                    for (const evolutionEntry of evolutionEntries){
+                        const evolutionsMatch = evolutionEntry.match(/^\s*(\w+)\s*,\s*(\w+)\s*,\s*(SPECIES_\w+)/)
+                        if(!evolutionsMatch)
+                            continue
+ 
+                        const method = evolutionsMatch[1]
+                        let condition = evolutionsMatch[2]
+                        let targetSpecies = evolutionsMatch[3]
  
                         const conditionsMatch = evolutionEntry.match(/CONDITIONS\s*\((.*)/) // CONDITIONS({IF_MIN_FRIENDSHIP, FRIENDSHIP_EVO_THRESHOLD}, {IF_TIME, TIME_NIGHT})}
                         if (conditionsMatch){
@@ -377,6 +488,7 @@ function regexBaseStats(textBaseStats, species){
                             species[name]["evolution"].push([method, condition, targetSpecies])
                         }
                     }
+                    */
                 }
             }
         }
