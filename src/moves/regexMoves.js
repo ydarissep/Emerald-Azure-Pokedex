@@ -59,6 +59,7 @@ function regexMoves(textMoves, moves){
         moves[move] = {}
         moves[move]["name"] = move
         moves[move]["changes"] = []
+        moves[move]["flags"] = []
         moves[move]["description"] = []
         moves[move]["ingameName"] = sanitizeString(move)
 
@@ -104,6 +105,16 @@ function regexMoves(textMoves, moves){
             else{
                 moves[move]["split"] = "SPLIT_STATUS"
             }
+        }
+        
+        const flagsMatch = moveMatch.match(/\.\w+\s*=\s*TRUE/ig)
+        if (flagsMatch){
+            flagsMatch.forEach(flagLine => {
+                const flagMatch = flagLine.match(/\.(\w+)\s*=\s*TRUE/)
+                if (flagMatch){
+                    moves[move]["flags"].push(flagMatch[1].replace(/([A-Z])/g, " $1").replace(/(\d+)/g, " $1"))
+                }
+            })
         }
 
         const target = moveMatch.match(/\.target\s*=\s*(?:(?:\(\s*)?\w+\s*>=\s*GEN_\d+(?:\s*\))?\s*\?\s*)?(\w+)/)
