@@ -33,69 +33,184 @@ function regexSpecies(textSpecies, species){
 
 
 
+
+
+
+
+
+// =====================================================================================================
+// regexBaseStats(textBaseStats, species)
+//
+// Reads species_info.h where every species is a plain C block (no NAME_INFO(...) macro call for a species):
+//     [SPECIES_BULBASAUR] = { .baseHP = 45, .types = { TYPE_GRASS, TYPE_POISON }, ... .evolutions = EVOLUTION({...}), },
+// The evolutions can be the macro call EVOLUTION({...}) or already expanded to (const struct Evolution[]) { {...} }.
+// Constants can be names (ITEM_X) or numbers that the preprocessor put in their place (see evolutionNumbers).
+//
+// Same job and same result as before:
+//   - fills species[name]: baseHP ... baseSpDefense, catchRate, type1/type2, item1/item2, eggGroup1/eggGroup2,
+//     abilities, levelUpLearnsets / TMHMLearnsets / tutorLearnsets (when the learnset is written in this file),
+//     evolution
+//   - returns [getBST(species), levelUpLearnsetConversionTable, teachableLearnsetsConversionTable,
+//              eggMoveLearnsetsConversionTable, frontPicConversionTable]
+//
+// How it works (instead of walking the file line by line):
+//   1. find each [SPECIES_X] = { ... } block by matching brackets
+//   2. cut the block into its ".field = value" pairs (only commas outside brackets/strings separate fields)
+//   3. hand every pair to the small handler for that field name (fieldHandlers below)
+// A word inside a description or inside a nested initializer can therefore never be taken for a field,
+// and it does not matter whether a species is on 30 lines or on one very long line.
+// =====================================================================================================
 function regexBaseStats(textBaseStats, species){
-    let frontPicConversionTable = {}
-    const gMonFrontPicsMatch = textBaseStats.match(/gMon(?:Still)?FrontPic_\w+.*?$/igm)
-    if (gMonFrontPicsMatch){
-        frontPicConversionTable["restoreSpeciesInfo"] = "\n"
-        gMonFrontPicsMatch.forEach(frontPicPath => {
-            frontPicConversionTable["restoreSpeciesInfo"] += frontPicPath + "\n"
-        })
+
+    const levelUpLearnsetConversionTable = {}, teachableLearnsetsConversionTable = {}, eggMoveLearnsetsConversionTable = {}, frontPicConversionTable = {}
+
+
+    // ------------------------------------------ small C helpers ------------------------------------------
+
+    // index of the closing quote of the string that opens at text[i]  ("..." with \" escapes)
+    const skipString = (text, i) => {
+        for (i++; i < text.length && text[i] !== '"'; i++){
+            if (text[i] === "\\")
+                i++
+        }
+        return i
+    }
+
+    // index of the bracket that closes the one at text[i]  (() {} []), strings are skipped. -1 if it never closes
+    const closeIndex = (text, i) => {
+        let depth = 0
+        for (; i < text.length; i++){
+            const c = text[i]
+            if (c === '"')
+                i = skipString(text, i)
+            else if (c === "(" || c === "{" || c === "[")
+                depth++
+            else if ((c === ")" || c === "}" || c === "]") && --depth === 0)
+                return i
+        }
+        return -1
+    }
+
+    // "a, (b, c), {d, e}"  ->  ["a", "(b, c)", "{d, e}"]      (commas inside brackets or strings do not split)
+    const splitTopLevel = text => {
+        const parts = []
+        let depth = 0, from = 0
+        for (let i = 0; i < text.length; i++){
+            const c = text[i]
+            if (c === '"')
+                i = skipString(text, i)
+            else if (c === "(" || c === "{" || c === "[")
+                depth++
+            else if (c === ")" || c === "}" || c === "]")
+                depth--
+            else if (c === "," && depth === 0){
+                parts.push(text.slice(from, i).trim())
+                from = i + 1
+            }
+        }
+        const last = text.slice(from).trim()
+        if (last !== "")
+            parts.push(last)
+        return parts
+    }
+
+    // C initializer -> nested arrays of strings. The two ways the file writes a list give the same result:
+    //   "(const struct Evolution[]) { {EVO_LEVEL, 16, SPECIES_X}, { 0xFFFF }, }"   expanded by the preprocessor
+    //   "EVOLUTION({EVO_LEVEL, 16, SPECIES_X})"                                      macro call, left as it is
+    //   ->  [["EVO_LEVEL", "16", "SPECIES_X"], ...]          (CONDITIONS({...}, {...}) is read the same way)
+    const parseInitializer = text => {
+        text = text.trim()
+        let inner = text
+        while (inner[0] === "(" && closeIndex(inner, 0) === inner.length - 1)      // ((...)) -> (...)
+            inner = inner.slice(1, -1).trim()
+        inner = inner.replace(/^\(\s*const\s+struct\s+\w+\s*\[\s*\]\s*\)\s*/, "")  // compound literal: (const struct X[]) { ... }
+        if (inner[0] === "{" && closeIndex(inner, 0) === inner.length - 1)
+            return splitTopLevel(inner.slice(1, -1)).map(parseInitializer)
+        const call = inner.match(/^(?:EVOLUTION|CONDITIONS)\s*\(/)                  // EVOLUTION(a, b) -> [a, b]
+        if (call && closeIndex(inner, call[0].length - 1) === inner.length - 1)
+            return splitTopLevel(inner.slice(call[0].length, -1)).map(parseInitializer)
+        return text.replace(/\s+/g, " ") // not a list: an expression, kept as it is written
+    }
+
+    // keeps the first branch of every #if / #ifdef / #ifndef ... #elif / #else ... #endif (nesting-safe), drops the other directives
+    const keepFirstBranch = text => {
+        const kept = [], stack = []   // one entry per open #if: true once its first branch is over
+        for (const line of text.split(/\r?\n/)){
+            const directive = line.match(/^\s*#\s*(\w+)/)
+            if (directive){
+                if (/^if/.test(directive[1]))
+                    stack.push(false)
+                else if (directive[1] === "elif" || directive[1] === "else"){
+                    if (stack.length)
+                        stack[stack.length - 1] = true
+                }
+                else if (directive[1] === "endif")
+                    stack.pop()
+                continue
+            }
+            if (!stack.some(Boolean))
+                kept.push(line)
+        }
+        return kept.join("\n")
+    }
+
+    // table[key] = [..., name]
+    const addTo = (table, key, name) => {
+        if (key in table)
+            table[key].push(name)
+        else
+            table[key] = [name]
+    }
+
+    // Some values are a macro name that the preprocessor left alone (.eggGroups = RALTS_FAMILY_EGG_GROUPS,
+    // .baseDefense = AEGISLASH_MAIN_STAT, .abilities = GENGAR_ABILITIES). Their first "#define NAME ..." line is read instead.
+    const defineLines = {}
+    const defineOf = name => {
+        if (!(name in defineLines)){
+            const define = textBaseStats.match(new RegExp(`#define\\s+${name}\\b.*$`, "im"))
+            defineLines[name] = define ? define[0] : null
+        }
+        return defineLines[name]
+    }
+    // "RALTS_FAMILY_EGG_GROUPS, ..." -> the text of its #define (or null)
+    const defineOfValue = value => {
+        const name = value.match(/^\w+/)
+        return name ? defineOf(name[0]) : null
     }
 
 
+    // ------------------------------------------ frontPic lines kept for later (unchanged) ------------------------------------------
+    const gMonFrontPicsMatch = textBaseStats.match(/gMon(?:Still)?FrontPic_\w+.*?$/igm)
+    if (gMonFrontPicsMatch)
+        frontPicConversionTable["restoreSpeciesInfo"] = "\n" + gMonFrontPicsMatch.join("\n") + "\n"
 
-    // because why not
-    let learnsetTable = {}
-    const sLearnsetMatch = textBaseStats.match(/(?:s\w+LevelUpLearnset|s\w+TeachableLearnset)\[\].*?}\s*;/igs)
-    if (sLearnsetMatch){
-        sLearnsetMatch.forEach(learnset => {
-            const keyMatch = learnset.match(/s\w+LevelUpLearnset|s\w+TeachableLearnset/i)
-            if (keyMatch){
-                learnsetTable[keyMatch[0]] = []
-                if (/TeachableLearnset/i.test(keyMatch[0])){
-                    const moveMatch = learnset.match(/MOVE_\w+/ig)
-                    if (moveMatch){
-                        moveMatch.forEach(moveName => {
-                            if (moveName in moves){
-                                learnsetTable[keyMatch[0]].push(moveName)
-                            }
-                        })
-                    }
-                }
-                else if (/LevelUpLearnset/i.test(keyMatch[0])){
-                    const levelMoveMatch = learnset.match(/\d+\s*,\s*MOVE_\w+/ig)
-                    if (levelMoveMatch){
-                        levelMoveMatch.forEach(levelMove => {
-                            const parseLevelMove = levelMove.match(/(\d+)\s*,\s*(MOVE_\w+)/i)
-                            if (parseLevelMove){
-                                if (parseLevelMove[2] in moves){
-                                    learnsetTable[keyMatch[0]].push([parseLevelMove[2], parseInt(parseLevelMove[1])])
-                                }
-                            }
-                        })
-                    }
+
+    // ------------------------------------------ learnsets written in this file ------------------------------------------
+    // learnsetTable["sBulbasaurLevelUpLearnset"] = [["MOVE_TACKLE", 1], ...]      learnsetTable["sXTeachableLearnset"] = ["MOVE_X", ...]
+    const learnsetTable = {}
+    const learnsetsMatch = textBaseStats.match(/(?:s\w+LevelUpLearnset|s\w+TeachableLearnset)\[\].*?}\s*;/igs)
+    if (learnsetsMatch){
+        for (const learnset of learnsetsMatch){
+            const key = learnset.match(/s\w+LevelUpLearnset|s\w+TeachableLearnset/i)[0]
+            learnsetTable[key] = []
+            if (/TeachableLearnset/i.test(key)){
+                for (const move of learnset.match(/MOVE_\w+/ig) || []){
+                    if (move in moves)
+                        learnsetTable[key].push(move)
                 }
             }
-        })
+            else{
+                for (const levelMove of learnset.match(/\d+\s*,\s*MOVE_\w+/ig) || []){
+                    const [, level, move] = levelMove.match(/(\d+)\s*,\s*(MOVE_\w+)/i)
+                    if (move in moves)
+                        learnsetTable[key].push([move, parseInt(level)])
+                }
+            }
+        }
     }
 
 
-
-
-
-
-
-
-
-    let lines = textBaseStats.split("\n")
-    lines = lines.flatMap(line => /\\\s*$/.test(line) ? [line] : line.split(/,\s*(?=\.\w+\s*=)/))
-
-    const regex = /baseHP|baseAttack|baseDefense|baseSpeed|baseSpAttack|baseSpDefense|types|itemCommon|itemRare|eggGroups|abilities|catchRate|levelUpLearnset|teachableLearnset|eggMoveLearnset|frontPic/
-    let stop = false, value, name, defines = {}, define = "", keep = false, argument = [], argumentDefine = [], start = false, defineEggGroups = {}
-    let levelUpLearnsetConversionTable = {}, teachableLearnsetsConversionTable = {}, eggMoveLearnsetsConversionTable = {}
-
-    // ---- evolutions ------------------------------------------------------------------------------------------
+    // ------------------------------------------ evolutions ------------------------------------------
     // The preprocessor replaced some constants by their value, so the file says
     //     {EVO_ITEM, 215, SPECIES_X}   {IF_GENDER, 0xFE}   {IF_WEATHER, 3}   {IF_MIN_FRIENDSHIP, ((8 >= 7) ? 160 : 220)}
     // where it used to say ITEM_ICE_STONE / MON_FEMALE / WEATHER_RAIN / FRIENDSHIP_EVO_THRESHOLD.
@@ -150,357 +265,206 @@ function regexBaseStats(textBaseStats, species){
         return word
     }
 
-    mainLoop: for(let i = 0; i < lines.length; i++){
-        const line = lines[i].trim()
+    let speciesNames = null   // only built if an evolution target is not a species name as it is
+    const evolutionRegex = /TIME(?:_)?|WEATHER(?:_)?|IF_MIN_FRIENDSHIP|_EVO_THRESHOLD|^MOVE_|^SPECIES_|^ITEM_|^MON_|^TYPE_/g
 
-        if(/SpeciesInfo/i.test(line))
-            start = true
-        if(/#else/i.test(line))
-            stop = true
-        if(/#endif/i.test(line))
-            stop = false
+    // .evolutions = (const struct Evolution[]) { {EVO_LEVEL, 0, SPECIES_X, ((const struct EvolutionParam[]) { {IF_TIME, TIME_NIGHT}, {CONDITIONS_END} })}, { 0xFFFF }, }
+    //  -> species[name].evolution.push([method, condition, target])  with  condition = "<param>_<cleaned words of every IF_ group>"
+    const unreadEvolutions = []
+    const readEvolutions = (name, value) => {
+        const evolutions = parseInitializer(value.replace(/\s*##\s*/g, "")) // SPECIES_SPEWPA_##ICY_SNOW (token pasting, if the file still has it)
+        if (!Array.isArray(evolutions)){
+            if (!/^(?:NULL|0)$/.test(value.trim()))
+                unreadEvolutions.push(name) // EVOLUTION(...) macro call that was not expanded
+            return
+        }
 
-        if(!stop && start){
-            if(/#define/.test(line) || keep){
-                const matchDefine = line.match(/#define (.*)/i)
-                if(matchDefine){
-                    if(!/\\/.test(line)){
-                        Object.keys(defines).forEach(testDefine => {
-                            const tempDefine = testDefine.match(/(\w+)/)
-                            if(tempDefine[1] && line.includes(tempDefine[1])){
-                                define = matchDefine[1].replace(testDefine, "").trim()
-                                defines[define] = defines[testDefine]
-                            }
-                        })
-                    }
-                    else{
-                        define = matchDefine[1].replaceAll("\\", "").trim()
-                        defines[define] = []
-                    }
-                }
-                else if(keep && define in defines){
-                    defines[define].push(line)
-                }
-                if(/\\/.test(line)){
-                    keep = true
-                }
-                else{
-                    keep = false
-                }
-            }
-            else{
-                const matchSpecies = line.match(/\[(SPECIES_\w+)\]\s*=/i)
-                if(matchSpecies){
-                    name = matchSpecies[1]
-                    stop = false
-                    argument = []
-                    argumentDefine = []
-                }
-                const matchSpeciesInfo = line.match(/\w+_INFO(?:\(.*?\))?/i)
-                if(matchSpeciesInfo && !/\\|#define/i.test(line)){
-                    matchDefine = matchSpeciesInfo[0].replaceAll(",", "").trim().match(/(\w+)(.*)/)
-                    define = matchDefine[1]
-                    if(matchDefine[2]){
-                        argument = matchDefine[2].match(/\w+/g)
-                    }
-                    Object.keys(defines).forEach(testDefine => {
-                        testDefine = testDefine.match(/(\w+)(.*)/)
-                        if(testDefine[1] && testDefine[1] === define){
-                            define = testDefine[0]
-                            if(testDefine[2]){
-                                argumentDefine = testDefine[2].match(/\w+/g)
-                            }
-                        }
-                    })
-                    if(define in defines){
-                        for(let j = 0; j < defines[define].length; j++){
-                            let newLine = defines[define][j].replaceAll(" ", "").replaceAll("}", ",")
-                            if(argument){
-                                for(let k = 0; k < argument.length; k++){
-                                    newLine = newLine.replace(new RegExp(`\\b${argumentDefine[k]}\\b`, "g"), argument[k])
-                                }
-                            }
-                            lines.splice(i+1, 0, newLine)
-                        }
-                    }
-                }
+        for (const evolution of evolutions){
+            if (!Array.isArray(evolution))
+                continue
+            const [method, param, target, conditionGroups] = evolution
+            if (!/^EVO_\w+$/.test(method) || !/^\w+$/.test(param) || !/^SPECIES_\w+$/.test(target))
+                continue // { 0xFFFF } = end of the list
 
-                if(/^\w+/.test(line.trim())){
-                    define = ""
-                    Object.keys(defines).forEach(testDefine => {
-                        const tempDefine = testDefine.match(/(\w+)/)
-                        if(tempDefine[1] && line.includes(tempDefine[1])){
-                            define = testDefine
-                        }
-                    })
-                    if(define in defines){
-                        for(let j = 0; j < defines[define].length; j++){
-                            lines.splice(i+1, 0, defines[define][j])
-                        }
-                    }
-                }
+            let condition = param
+            if (method === "EVO_ITEM")
+                condition = restoreEvolutionName(evolutionNumbers.items, condition)
 
-
-                const matchRegex = line.match(regex)                
-                if(matchRegex && name in species){
-                    let match = matchRegex[0]
-
-                    value = null
-                    if(match === "baseHP" || match === "baseAttack" || match === "baseDefense" || match === "baseSpeed" || match === "baseSpAttack" || match === "baseSpDefense" || match === "catchRate"){
-                        let matchInt = line.match(/=.*?(\d+)\s*(?=:|,|$)/)
-                        if(!matchInt){
-                            const macroName = line.match(/=\s*(\w+)/)
-                            const macroDefine = macroName && textBaseStats.match(new RegExp(`#define\\s+${macroName[1]}\\b.*$`, "im"))
-                            if(macroDefine)
-                                matchInt = macroDefine[0].match(/(\d+)\s*(?=:|\)|$)/)
-                        }
-                        if(matchInt)
-                            value = parseInt(matchInt[1])
-                    }
-                    else if(match === "itemCommon" || match === "itemRare" || match === "eggGroup1" || match === "eggGroup2"){
-                        value = line.match(/\w+_\w+/i)
-                        if(value)
-                            value = value[0]
-                    }
-                    else if(match === "types" && /\.types/.test(line)){
-                        if(!stop){
-                            value = line.match(/TYPE_\w+/ig)
-                            if (/ARCEUS|SILVALLY/.test(name)){
-                                value = [name.replaceAll(/SPECIES_ARCEUS|SPECIES_SILVALLY/g, "TYPE")]
-                            }
-                            if(value[0]){
-                                species[name]["type1"] = value[0]
-                            }
-                            if(value[1]){
-                                species[name]["type2"] = value[1]
-                            }
-                            else{
-                                species[name]["type2"] = value[0]
-                            }
-                        }
-                        continue mainLoop
-                    }
-                    else if(match === "eggGroups" && /\.eggGroups/.test(line)){
-                        if(!stop){
-                            value = line.match(/EGG_GROUP_\w+/ig)
-                            if (!value){
-                                const matchFamillyEggGroups = line.match(/\.eggGroups\s*=\s*(\w+)/i)
-                                if (matchFamillyEggGroups){
-                                    if (matchFamillyEggGroups[1] in defineEggGroups){
-                                        value = defineEggGroups[matchFamillyEggGroups[1]]
-                                    }
-                                    else{
-                                        const findFamillyEggGroups = textBaseStats.match(new RegExp(`#define\\s*${matchFamillyEggGroups[1]}.*?$`, "im"))
-                                        if (findFamillyEggGroups){
-                                            value = findFamillyEggGroups[0].match(/EGG_GROUP_\w+/ig)
-                                            defineEggGroups[matchFamillyEggGroups[1]] = value
-                                        }
-                                    }
-                                }
-                            }
-                            if(value[0]){
-                                species[name]["eggGroup1"] = value[0]
-                            }
-                            if(value[1]){
-                                species[name]["eggGroup2"] = value[1]
-                            }
-                        }
-                        continue mainLoop
-                    }
-                    else if(match === "abilities" && /\.abilities/.test(line)){
-                        value = line.match(/ABILITY_\w+/ig)
-                        if(!value){
-                            const familyAbilities = line.match(/\.abilities\s*=\s*(\w+)/i)
-                            const findFamilyAbilities = familyAbilities && textBaseStats.match(new RegExp(`#define\\s+${familyAbilities[1]}\\b.*$`, "im"))
-                            if(findFamilyAbilities)
-                                value = findFamilyAbilities[0].match(/ABILITY_\w+/ig)
-                        }
-                        if(value){
-                            for (let i = 0; i < 3; i++){
-                                if((value[i] === "ABILITY_NONE" || value[i] === undefined) && i >= 1)
-                                    value[i] = value[i-1]
-                            }
-                        }
-                    }
-                    else if (match === "levelUpLearnset"){
-                        const levelUpLearnsetMatch = line.match(/levelUpLearnset\s*=\s*(s\w+LevelUpLearnset)/i)
-                        if (levelUpLearnsetMatch){
-                            if (levelUpLearnsetMatch[1] in learnsetTable){
-                                species[name]["levelUpLearnsets"] = learnsetTable[levelUpLearnsetMatch[1]]
-                            }
-                            else{
-                                if (levelUpLearnsetMatch[1] in levelUpLearnsetConversionTable){
-                                    levelUpLearnsetConversionTable[levelUpLearnsetMatch[1]].push(name)
-                                }
-                                else{
-                                    levelUpLearnsetConversionTable[levelUpLearnsetMatch[1]] = [name]
-                                }
-                            }
-                        }
-                    }
-                    else if (match === "teachableLearnset"){
-                        const teachableLearnsetMatch = line.match(/teachableLearnset\s*=\s*(s\w+TeachableLearnset)/i)
-                        if (teachableLearnsetMatch){
-                            if (teachableLearnsetMatch[1] in learnsetTable){
-                                species[name]["TMHMLearnsets"] = learnsetTable[teachableLearnsetMatch[1]]
-                                species[name]["tutorLearnsets"] = learnsetTable[teachableLearnsetMatch[1]]
-                            }
-                            else{
-                                if (teachableLearnsetMatch[1] in teachableLearnsetsConversionTable){
-                                    teachableLearnsetsConversionTable[teachableLearnsetMatch[1]].push(name)
-                                }
-                                else{
-                                    teachableLearnsetsConversionTable[teachableLearnsetMatch[1]] = [name]
-                                }
-                            }
-                        }
-                    }
-                    else if (match === "eggMoveLearnset"){
-                        const eggMoveLearnsetMatch = line.match(/eggMoveLearnset\s*=\s*(s\w+EggMoveLearnset)/i)
-                        if (eggMoveLearnsetMatch){
-                            if (eggMoveLearnsetMatch[1] in eggMoveLearnsetsConversionTable){
-                                eggMoveLearnsetsConversionTable[eggMoveLearnsetMatch[1]].push(name)
-                            }
-                            else{
-                                eggMoveLearnsetsConversionTable[eggMoveLearnsetMatch[1]] = [name]
-                            }
-                        }
-                    }
-                    else if (match === "frontPic"){
-                        const frontPicMatch = line.match(/frontPic\s*=\s*(\w+(?:\s*##\s*\w+)?)/i)
-                        if (frontPicMatch){
-                            const frontPic = frontPicMatch[1].replace(/\s*##\s*/g, "")   // gMonFrontPic_Unown##A -> gMonFrontPic_UnownA
-                            if (frontPic in frontPicConversionTable){
-                                frontPicConversionTable[frontPic].push(name)
-                            }
-                            else{
-                                frontPicConversionTable[frontPic] = [name]
-                            }
-                        }
-                    }
-
-                    if(!stop){
-                        if(match === "itemCommon"){
-                            match = "item1"
-                        }
-                        else if(match === "itemRare"){
-                            match = "item2"   
-                        }
-                        if(value != null)
-                            species[name][match] = value
-                    }
-                }
-                else{
-                    // Token pasting left over from macros: SPECIES_SPEWPA_##ICY_SNOW -> SPECIES_SPEWPA_ICY_SNOW
-                    const evolutionLine = line.replace(/\s*##\s*/g, "")
- 
-                    // A line can hold several evolutions: EVOLUTION({EVO_ITEM, ...}, {EVO_ITEM, ...}).
-                    // Splitting on every "{EVO_..." gives one chunk per evolution (and each chunk keeps its own CONDITIONS)
-                    const evolutionEntries = evolutionLine.split(/\{(?=\s*EVO_\w+)/).slice(1)
-                    for (const evolutionEntry of evolutionEntries){
-                        const evolutionsMatch = evolutionEntry.match(/^\s*(\w+)\s*,\s*(\w+)\s*,\s*(SPECIES_\w+)/)
-                        if(!evolutionsMatch)
-                            continue
- 
-                        const method = evolutionsMatch[1]
-                        let condition = evolutionsMatch[2]
-                        let targetSpecies = evolutionsMatch[3]
-
-                        // {EVO_ITEM, 215, SPECIES_X}: the item is a number now
-                        if (method === "EVO_ITEM")
-                            condition = restoreEvolutionName(evolutionNumbers.items, condition)
-
-                        // Every {IF_...} group of this evolution. It is the same in both forms of the file:
-                        //   CONDITIONS({IF_TIME, TIME_NIGHT}, {IF_KNOWS_MOVE, MOVE_X})                                   (macro, before)
-                        //   ((const struct EvolutionParam[]) { {IF_TIME, TIME_NIGHT}, {IF_KNOWS_MOVE, 5}, {CONDITIONS_END} })   (expanded, now)
-                        // {CONDITIONS_END} and { 0xFFFF } are not IF_ groups, so they are skipped on their own.
-                        const conditionMatch = evolutionEntry.match(/\{\s*IF_[^{}]*\}/g) // {IF_MIN_FRIENDSHIP, ((8 >= 7) ? 160 : 220)}, {IF_TIME, TIME_NIGHT}
-                        if (conditionMatch){
-                            for (let c = 0; c < conditionMatch.length; c++){
-                                // ((8 >= 7) ? 160 : 220) is what FRIENDSHIP_EVO_THRESHOLD expands to
-                                const group = conditionMatch[c].replace(/\(\(\s*\d+\s*>=\s*\d+\s*\)\s*\?\s*\d+\s*:\s*\d+\s*\)/, "FRIENDSHIP_EVO_THRESHOLD")
-                                const conditions = group.match(/\w+/g) // IF_MIN_FRIENDSHIP, FRIENDSHIP_EVO_THRESHOLD
-                                if (conditions){
-                                    for (let w = 0; w < conditions.length; w++){
-                                        let word = conditions[w]
-                                        if (conditions[0] === "IF_WEATHER" && w === 1)
-                                            word = restoreEvolutionName(evolutionNumbers.weather, word)
-                                        else if (conditions[0] === "IF_GENDER" && w === 1)
-                                            word = restoreEvolutionName(evolutionNumbers.gender, word)
-                                        else if (/ITEM/.test(conditions[0]) && w === 1) // IF_HOLD_ITEM_NO_CONSUME, IF_BAG_ITEM_COUNT (item, count): only the item is an id
-                                            word = restoreEvolutionName(evolutionNumbers.items, word)
-                                        condition += "_" + word.replaceAll(/TIME(?:_)?|WEATHER(?:_)?|IF_MIN_FRIENDSHIP|_EVO_THRESHOLD|^MOVE_|^SPECIES_|^ITEM_|^MON_|^TYPE_/g, "")
-                                    }
-                                }
-                            }
-                        }
-
-                        if (!(targetSpecies in species)){
-                            const form = Object.keys(species).find(speciesName => speciesName.startsWith(targetSpecies + "_"))
-                            if (form){
-                                targetSpecies = form
-                            }
-                        }
- 
-                        if (targetSpecies in species){
-                            species[name]["evolution"].push([method, condition, targetSpecies])
-                        }
-                    }
-                    /*
-                    // Token pasting left over from macros: SPECIES_SPEWPA_##ICY_SNOW -> SPECIES_SPEWPA_ICY_SNOW
-                    const evolutionLine = line.replace(/\s*##\s* /g, "")
- 
-                    // A line can hold several evolutions: EVOLUTION({EVO_ITEM, ...}, {EVO_ITEM, ...}).
-                    // Splitting on every "{EVO_..." gives one chunk per evolution (and each chunk keeps its own CONDITIONS)
-                    const evolutionEntries = evolutionLine.split(/\{(?=\s*EVO_\w+)/).slice(1)
-                    for (const evolutionEntry of evolutionEntries){
-                        const evolutionsMatch = evolutionEntry.match(/^\s*(\w+)\s*,\s*(\w+)\s*,\s*(SPECIES_\w+)/)
-                        if(!evolutionsMatch)
-                            continue
- 
-                        const method = evolutionsMatch[1]
-                        let condition = evolutionsMatch[2]
-                        let targetSpecies = evolutionsMatch[3]
- 
-                        const conditionsMatch = evolutionEntry.match(/CONDITIONS\s*\((.*)/) // CONDITIONS({IF_MIN_FRIENDSHIP, FRIENDSHIP_EVO_THRESHOLD}, {IF_TIME, TIME_NIGHT})}
-                        if (conditionsMatch){
-                            const conditionMatch = conditionsMatch[1].match(/\{[^{}]*\}/g) // {IF_MIN_FRIENDSHIP, FRIENDSHIP_EVO_THRESHOLD}, {IF_TIME, TIME_NIGHT}
-                            if (conditionMatch){
-                                for (let c = 0; c < conditionMatch.length; c++){
-                                    const conditions = conditionMatch[c].match(/\w+/g) // IF_MIN_FRIENDSHIP, FRIENDSHIP_EVO_THRESHOLD
-                                    if (conditions){
-                                        for (let w = 0; w < conditions.length; w++){
-                                            condition += "_" + conditions[w].replaceAll(/TIME(?:_)?|WEATHER(?:_)?|IF_MIN_FRIENDSHIP|_EVO_THRESHOLD|^MOVE_|^SPECIES_|^ITEM_|^MON_|^TYPE_/g, "")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (!(targetSpecies in species)){
-                            const form = Object.keys(species).find(speciesName => speciesName.startsWith(targetSpecies + "_"))
-                            if (form){
-                                targetSpecies = form
-                            }
-                        }
- 
-                        if (targetSpecies in species){
-                            species[name]["evolution"].push([method, condition, targetSpecies])
-                        }
-                    }
-                    */
+            for (const group of Array.isArray(conditionGroups) ? conditionGroups : []){
+                if (!Array.isArray(group) || !/^IF_/.test(group[0]))
+                    continue // {CONDITIONS_END}
+                // ((8 >= 7) ? 160 : 220) is what FRIENDSHIP_EVO_THRESHOLD expands to
+                const words = group.join(",").replace(/\(\(\s*\d+\s*>=\s*\d+\s*\)\s*\?\s*\d+\s*:\s*\d+\s*\)/, "FRIENDSHIP_EVO_THRESHOLD").match(/\w+/g)
+                for (let w = 0; w < words.length; w++){
+                    let word = words[w]
+                    if (words[0] === "IF_WEATHER" && w === 1)
+                        word = restoreEvolutionName(evolutionNumbers.weather, word)
+                    else if (words[0] === "IF_GENDER" && w === 1)
+                        word = restoreEvolutionName(evolutionNumbers.gender, word)
+                    else if (/ITEM/.test(words[0]) && w === 1) // IF_HOLD_ITEM_NO_CONSUME, IF_BAG_ITEM_COUNT (item, count): only the item is an id
+                        word = restoreEvolutionName(evolutionNumbers.items, word)
+                    condition += "_" + word.replaceAll(evolutionRegex, "")
                 }
             }
+
+            // a target that is not a species as it is (SPECIES_MOTHIM) becomes its first form (SPECIES_MOTHIM_PLANT)
+            let targetSpecies = target
+            if (!(targetSpecies in species)){
+                speciesNames ??= Object.keys(species)
+                const form = speciesNames.find(speciesName => speciesName.startsWith(targetSpecies + "_"))
+                if (form)
+                    targetSpecies = form
+            }
+            if (targetSpecies in species)
+                species[name]["evolution"].push([method, condition, targetSpecies])
         }
     }
-    
+
+
+    // ------------------------------------------ one handler per ".field" we care about ------------------------------------------
+    // handler(name, value): `value` is the text after "=" (without the comma). To read one more field, add it here.
+    const fieldHandlers = {
+        types(name, value){
+            let types = value.match(/TYPE_\w+/ig) || []
+            if (/ARCEUS|SILVALLY/.test(name))
+                types = [name.replaceAll(/SPECIES_ARCEUS|SPECIES_SILVALLY/g, "TYPE")]
+            if (types[0])
+                species[name]["type1"] = types[0]
+            if (types[1])
+                species[name]["type2"] = types[1]
+            else if (types[0])
+                species[name]["type2"] = types[0]
+        },
+
+        eggGroups(name, value){
+            let eggGroups = value.match(/EGG_GROUP_\w+/ig)
+            if (!eggGroups)
+                eggGroups = (defineOfValue(value) || "").match(/EGG_GROUP_\w+/ig)
+            if (eggGroups){
+                species[name]["eggGroup1"] = eggGroups[0]
+                if (eggGroups[1])
+                    species[name]["eggGroup2"] = eggGroups[1]
+            }
+        },
+
+        abilities(name, value){
+            let abilities = value.match(/ABILITY_\w+/ig)
+            if (!abilities)
+                abilities = (defineOfValue(value) || "").match(/ABILITY_\w+/ig)
+            if (abilities){
+                for (let i = 1; i < 3; i++){ // [A, NONE, C] -> [A, A, C]   [A] -> [A, A, A]
+                    if (abilities[i] === "ABILITY_NONE" || abilities[i] === undefined)
+                        abilities[i] = abilities[i - 1]
+                }
+                species[name]["abilities"] = abilities
+            }
+        },
+
+        itemCommon(name, value){
+            const item = value.match(/\w+_\w+/)
+            if (item)
+                species[name]["item1"] = item[0]
+        },
+        itemRare(name, value){
+            const item = value.match(/\w+_\w+/)
+            if (item)
+                species[name]["item2"] = item[0]
+        },
+
+        levelUpLearnset(name, value){
+            const learnset = value.match(/^(s\w+LevelUpLearnset)/i)
+            if (learnset){
+                if (learnset[1] in learnsetTable)
+                    species[name]["levelUpLearnsets"] = learnsetTable[learnset[1]]
+                else
+                    addTo(levelUpLearnsetConversionTable, learnset[1], name)
+            }
+        },
+        teachableLearnset(name, value){
+            const learnset = value.match(/^(s\w+TeachableLearnset)/i)
+            if (learnset){
+                if (learnset[1] in learnsetTable){
+                    species[name]["TMHMLearnsets"] = learnsetTable[learnset[1]]
+                    species[name]["tutorLearnsets"] = learnsetTable[learnset[1]]
+                }
+                else
+                    addTo(teachableLearnsetsConversionTable, learnset[1], name)
+            }
+        },
+        eggMoveLearnset(name, value){
+            const learnset = value.match(/^(s\w+EggMoveLearnset)/i)
+            if (learnset)
+                addTo(eggMoveLearnsetsConversionTable, learnset[1], name)
+        },
+
+        frontPic(name, value){
+            const frontPic = value.match(/^(\w+(?:\s*##\s*\w+)?)/) // gMonFrontPic_Unown ##A (token pasting, if the file still has it)
+            if (frontPic)
+                addTo(frontPicConversionTable, frontPic[1].replace(/\s*##\s*/g, ""), name)
+        },
+
+        evolutions: readEvolutions
+    }
+
+    // numbers: .baseHP = 45   (a ternary such as ((8 >= 7) ? 90 : 80) gives its first number, like before)
+    for (const stat of ["baseHP", "baseAttack", "baseDefense", "baseSpeed", "baseSpAttack", "baseSpDefense", "catchRate"]){
+        fieldHandlers[stat] = (name, value) => {
+            let number = ("=" + value).match(/=.*?(\d+)\s*(?=:|,|$)/)
+            if (!number)
+                number = (defineOfValue(value) || "").match(/(\d+)\s*(?=:|\)|$)/)
+            if (number)
+                species[name][stat] = parseInt(number[1])
+        }
+    }
+
+
+    // ------------------------------------------ the species blocks ------------------------------------------
+    let blocks = 0, cutShort = false
+    const arrayStart = textBaseStats.search(/SpeciesInfo/i) // gSpeciesInfo[] = {   (nothing before this counts)
+    if (arrayStart !== -1){
+        let text = textBaseStats.slice(arrayStart)
+        if (/^[ \t]*#/m.test(text))
+            text = keepFirstBranch(text) // no directive is left in the array of this file; this is for a file that has some
+
+        const header = /\[\s*(SPECIES_\w+)\s*\]\s*=\s*\{/g
+        let match
+        while ((match = header.exec(text))){
+            const open = match.index + match[0].length - 1
+            const close = closeIndex(text, open)
+            if (close === -1){
+                console.warn("regexBaseStats: the block of " + match[1] + " is never closed, the rest of the file is ignored")
+                cutShort = true
+                break
+            }
+            header.lastIndex = close // the next header is searched after this block
+            blocks++
+
+            const name = match[1]
+            if (!(name in species))
+                continue
+
+            for (const field of splitTopLevel(text.slice(open + 1, close))){
+                const pair = field.match(/^\.(\w+)\s*=(?!=)\s*([\s\S]*)$/) // .baseHP = 45
+                if (pair && fieldHandlers.hasOwnProperty(pair[1]))
+                    fieldHandlers[pair[1]](name, pair[2])
+            }
+        }
+
+        // every "[SPECIES_X] =" must have been a { ... } block, otherwise it was a macro call that was not expanded
+        const written = (text.match(/\[\s*SPECIES_\w+\s*\]\s*=/g) || []).length
+        if (written > blocks && !cutShort)
+            console.warn("regexBaseStats: " + (written - blocks) + " species are not written as a { ... } block (a NAME_INFO(...) macro call?) and were skipped. This function needs every species to be a plain block")
+    }
+    if (!blocks)
+        console.warn("regexBaseStats: no '[SPECIES_X] = { ... }' block found. This function needs every species to be a plain block")
+    if (unreadEvolutions.length)
+        console.warn("regexBaseStats: evolutions are neither EVOLUTION({...}) nor an expanded list for " + unreadEvolutions.length + " species, e.g. " + unreadEvolutions.slice(0, 3).join(", "))
+
+    if (missingEvolutionNumbers.size)
+        console.warn("Evolution numbers missing from evolutionNumbers (left as numbers):", [...missingEvolutionNumbers].join(", "))
+
     return [getBST(species), levelUpLearnsetConversionTable, teachableLearnsetsConversionTable, eggMoveLearnsetsConversionTable, frontPicConversionTable]
 }
-
-
-
-
-
 
 
 
