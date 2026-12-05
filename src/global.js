@@ -1,5 +1,5 @@
 window.repo = "ydarissep/Emerald-Azure-DexHelper/main"
-window.checkUpdate = "5 azure"
+window.checkUpdate = "6 azure"
 window.showShinyToggle = true
 
 
