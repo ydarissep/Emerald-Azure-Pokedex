@@ -385,7 +385,7 @@ function regexBaseStats(textBaseStats, species){
             if (learnset){
                 if (learnset[1] in learnsetTable){
                     species[name]["TMHMLearnsets"] = learnsetTable[learnset[1]]
-                    species[name]["tutorLearnsets"] = learnsetTable[learnset[1]]
+                    //species[name]["tutorLearnsets"] = learnsetTable[learnset[1]]
                 }
                 else
                     addTo(teachableLearnsetsConversionTable, learnset[1], name)
@@ -669,7 +669,7 @@ function regexTeachableLearnsets(textTeachableLearnsets, conversionTable, specie
             for(let i = 0; i < speciesArray.length; i++){
                 if(move in moves){
                     species[speciesArray[i]]["TMHMLearnsets"].push(move)
-                    species[speciesArray[i]]["tutorLearnsets"].push(move)
+                    //species[speciesArray[i]]["tutorLearnsets"].push(move)
                 }
             }
         }
@@ -839,6 +839,89 @@ function regexForms(textForms, species){
 
     return species
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function getTutorMovesLearnsetsConversionTable(textTutorMovesPointers){
+    const lines = textTutorMovesPointers.split("\n")
+    let conversionTable = {}
+
+    lines.forEach(line => {
+
+        const matchSpecies = line.match(/SPECIES_\w+/i)
+        if(matchSpecies){
+            const value = matchSpecies[0]
+
+
+            const matchConversion = line.match(/s\w+TutorLearnset/i)
+            if(matchConversion){
+                const index = matchConversion[0]
+
+
+                if(conversionTable[index] === undefined) // DO NOT TOUCH THAT FUTURE ME, THIS IS THE WAY, DON'T QUESTION ME
+                    conversionTable[index] = [value]
+                else // DO NOT TOUCH THAT FUTURE ME, THIS IS THE WAY, DON'T QUESTION ME
+                    conversionTable[index].push(value)
+            }
+        }
+    })
+    return conversionTable
+}
+
+function regexTutorMovesLearnsets(textTutorMoves, conversionTable, species){
+    const lines = textTutorMoves.split("\n")
+    let speciesArray = []
+
+    lines.forEach(line => {
+        const matchConversion = line.match(/s\w+TutorLearnset/i)
+        if(matchConversion){
+            const index = matchConversion[0]
+            speciesArray = conversionTable[index]
+        }
+
+
+        const matchMove = line.match(/MOVE_\w+/i)
+        if(matchMove && speciesArray){
+            const move = matchMove[0]
+            for(let i = 0; i < speciesArray.length; i++){
+                if(move in moves && speciesArray[i] in species){
+                    species[speciesArray[i]]["tutorLearnsets"].push(move)
+                }
+            }
+        }
+    })
+
+    //return altFormsLearnsets(species, "forms", "tutorLearnsets")
+    return species
+}
+
+
+
+
+
+
+
+
+
 
 
 

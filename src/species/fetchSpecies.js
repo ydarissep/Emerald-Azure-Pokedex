@@ -79,6 +79,19 @@ async function getForms(species){
     return regexForms(textForms, species)
 }
 
+async function getTutorMovesLearnsets(species){
+    const rawTutorMoves = await fetch(`https://raw.githubusercontent.com/${repo}/src/data/pokemon/tutor_learnsets.h`)
+    const textTutorMoves = await rawTutorMoves.text()
+
+    const rawTutorMovesPointers = await fetch(`https://raw.githubusercontent.com/${repo}/src/data/pokemon/tutor_learnset_pointers.h`)
+    const textTutorMovesPointers = await rawTutorMovesPointers.text()
+
+
+    const tutorMovesLearnsetsConversionTable = getTutorMovesLearnsetsConversionTable(textTutorMovesPointers)
+
+    return regexTutorMovesLearnsets(textTutorMoves, tutorMovesLearnsetsConversionTable, species)
+}
+
 async function getEggMovesLearnsets(species){
     /*
     const rawEggMoves = await fetch(`https://raw.githubusercontent.com/${repo}/src/data/pokemon/egg_moves.h`)
@@ -137,6 +150,7 @@ async function buildSpeciesObj(){
     //species = await getLevelUpLearnsets(species) // done in getBaseStats
     //species = await getTeachableLearnsets(species) // done in getBaseStats
     species = await getEggMovesLearnsets(species) // done in getBaseStats
+    species = await getTutorMovesLearnsets(species) // done in getBaseStats
     //species = await getSprite(species) // done in getBaseStats
 
     await localStorage.setItem("species", LZString.compressToUTF16(JSON.stringify(species)))

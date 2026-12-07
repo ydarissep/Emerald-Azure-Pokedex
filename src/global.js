@@ -1,5 +1,5 @@
 window.repo = "ydarissep/Emerald-Azure-DexHelper/main"
-window.checkUpdate = "6 azure"
+window.checkUpdate = "7 azure"
 window.showShinyToggle = true
 
 
@@ -19,8 +19,8 @@ fetch('https://raw.githubusercontent.com/ydarissep/dex-core/main/index.html').th
     document.title = "Azure Dex"
     document.getElementById("footerName").innerText = "Emerald Azure\nYdarissep Pokedex"
 
-    document.getElementById("speciesPanelTMHMTable").innerHTML = document.getElementById("speciesPanelTMHMTable").innerHTML.replace("TM/HM", "Teachable")
-    document.getElementById("speciesPanelTutorTable").classList.add("hide")
+    //document.getElementById("speciesPanelTMHMTable").innerHTML = document.getElementById("speciesPanelTMHMTable").innerHTML.replace("TM/HM", "Teachable")
+    //document.getElementById("speciesPanelTutorTable").classList.add("hide")
 
 
     await fetch("https://raw.githubusercontent.com/ydarissep/dex-core/main/src/global.js").then(async response => {
